@@ -6,7 +6,7 @@ pipeline {
         IMAGE_NAME = 'employee-management'
         IMAGE_TAG = "${BUILD_NUMBER}"
         CONTAINER_NAME = 'employee-management'
-        DB_PASSWORD = credentials('asdf')
+        DB_PASSWORD = credentials('employee-db-password')
     }
 
     stages {
