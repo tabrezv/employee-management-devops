@@ -19,7 +19,6 @@ pipeline {
 
         stage('Build and Test') {
             steps {
-                echo 'Building and testing Spring Boot application'
                 sh './mvnw -B clean verify'
             }
         }
@@ -33,43 +32,108 @@ pipeline {
 
         stage('Build Docker Image') {
             steps {
-                echo 'Building versioned Docker image'
                 sh 'docker build -t ${IMAGE_NAME}:${IMAGE_TAG} .'
             }
         }
 
-        stage('Deploy Container') {
+        stage('Deploy and Verify') {
             steps {
-                echo 'Deploying Employee Management application'
-
                 sh '''
-                    docker rm -f ${CONTAINER_NAME} || true
+                    set +x
+
+                    CANDIDATE="${CONTAINER_NAME}-candidate-${BUILD_NUMBER}"
+
+                    PREVIOUS_IMAGE=$(docker inspect \
+                        --format='{{.Config.Image}}' \
+                        "${CONTAINER_NAME}" 2>/dev/null || true)
+
+                    echo "Previous image: ${PREVIOUS_IMAGE:-none}"
+
+                    wait_for_health() {
+                        for i in $(seq 1 15); do
+                            if curl -fsS "$1" >/dev/null; then
+                                return 0
+                            fi
+                            sleep 2
+                        done
+                        return 1
+                    }
+
+                    rollback() {
+                        echo "Restoring previous version"
+
+                        docker rm -f "${CONTAINER_NAME}" 2>/dev/null || true
+
+                        if [ -z "$PREVIOUS_IMAGE" ]; then
+                            echo "No previous image available"
+                            return 1
+                        fi
+
+                        docker run -d \
+                            --name "${CONTAINER_NAME}" \
+                            -p 8081:8081 \
+                            -e DB_URL=jdbc:postgresql://host.docker.internal:5432/employee_db \
+                            -e DB_USERNAME=employee_user \
+                            -e DB_PASSWORD \
+                            "$PREVIOUS_IMAGE" || return 1
+
+                        wait_for_health http://localhost:8081/actuator/health
+                    }
+
+                    docker rm -f "$CANDIDATE" 2>/dev/null || true
+
+                    echo "Starting candidate container"
 
                     docker run -d \
-                        --name ${CONTAINER_NAME} \
+                        --name "$CANDIDATE" \
+                        -p 8082:8081 \
+                        -e DB_URL=jdbc:postgresql://host.docker.internal:5432/employee_db \
+                        -e DB_USERNAME=employee_user \
+                        -e DB_PASSWORD \
+                        "${IMAGE_NAME}:${IMAGE_TAG}"
+
+                    if ! wait_for_health http://localhost:8082/actuator/health; then
+                        echo "Candidate health check failed"
+                        docker logs "$CANDIDATE" || true
+                        docker rm -f "$CANDIDATE" || true
+                        echo "Previous application remains running"
+                        exit 1
+                    fi
+
+                    echo "Candidate is healthy"
+
+                    docker rm -f "$CANDIDATE"
+
+                    docker rm -f "${CONTAINER_NAME}" || true
+
+                    echo "Deploying new production version"
+
+                    if ! docker run -d \
+                        --name "${CONTAINER_NAME}" \
                         -p 8081:8081 \
                         -e DB_URL=jdbc:postgresql://host.docker.internal:5432/employee_db \
                         -e DB_USERNAME=employee_user \
-                        -e DB_PASSWORD="$DB_PASSWORD" \
-                        ${IMAGE_NAME}:${IMAGE_TAG}
-                '''
-            }
-        }
+                        -e DB_PASSWORD \
+                        "${IMAGE_NAME}:${IMAGE_TAG}"; then
 
-        stage('Verify Deployment') {
-            steps {
-                sh '''
-                    for i in $(seq 1 15); do
-                        if curl -fsS http://localhost:8081/actuator/health; then
-                            echo "Application is healthy"
-                            exit 0
+                        rollback
+                        exit 1
+                    fi
+
+                    if wait_for_health http://localhost:8081/actuator/health; then
+                        echo "Deployment successful!"
+                    else
+                        echo "Production health check failed"
+                        docker logs "${CONTAINER_NAME}" || true
+
+                        if rollback; then
+                            echo "Rollback successful"
+                        else
+                            echo "CRITICAL: Rollback failed"
                         fi
-                        sleep 2
-                    done
 
-                    echo "Application health check failed"
-                    docker logs ${CONTAINER_NAME}
-                    exit 1
+                        exit 1
+                    fi
                 '''
             }
         }
