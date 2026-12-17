@@ -1,4 +1,4 @@
-
+```groovy
 pipeline {
     agent any
 
@@ -11,18 +11,21 @@ pipeline {
 
     stages {
 
+        // Stage 1: Checkout
         stage('Checkout') {
             steps {
                 echo 'Source code checked out from GitHub'
             }
         }
 
+        // Stage 2: Build and Test
         stage('Build and Test') {
             steps {
                 sh './mvnw -B clean verify'
             }
         }
 
+        // Stage 3: Archive Artifact
         stage('Archive Artifact') {
             steps {
                 archiveArtifacts artifacts: 'target/*.jar',
@@ -30,12 +33,39 @@ pipeline {
             }
         }
 
+        // Stage 4: Build Docker Image
         stage('Build Docker Image') {
             steps {
                 sh 'docker build -t ${IMAGE_NAME}:${IMAGE_TAG} .'
             }
         }
 
+        // Stage 5: Push Docker Image to Docker Hub
+        stage('Push Docker Image') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'dockerhub-credentials',
+                    usernameVariable: 'DOCKER_USER',
+                    passwordVariable: 'DOCKER_PASS'
+                )]) {
+                    sh '''
+                        set +x
+
+                        echo "$DOCKER_PASS" | docker login \
+                            -u "$DOCKER_USER" --password-stdin
+
+                        trap 'docker logout >/dev/null 2>&1 || true' EXIT
+
+                        docker tag "${IMAGE_NAME}:${IMAGE_TAG}" \
+                            "$DOCKER_USER/employee-management:${IMAGE_TAG}"
+
+                        docker push "$DOCKER_USER/employee-management:${IMAGE_TAG}"
+                    '''
+                }
+            }
+        }
+
+        // Stage 6: Deploy and Verify
         stage('Deploy and Verify') {
             steps {
                 sh '''
@@ -139,6 +169,7 @@ pipeline {
         }
     }
 
+    // Post-build actions
     post {
         success {
             echo 'CI/CD Pipeline completed successfully!'
@@ -149,3 +180,4 @@ pipeline {
         }
     }
 }
+```
